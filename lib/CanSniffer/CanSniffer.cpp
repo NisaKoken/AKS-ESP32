@@ -1,14 +1,7 @@
 #include "CanSniffer.h"
 
-const BaudConfig CanSniffer::BAUD_LIST[] = {
-    {CAN_500KBPS, "500 kbps"},
-    {CAN_250KBPS, "250 kbps"},
-    {CAN_125KBPS, "125 kbps"},
-};
-
 CanSniffer::CanSniffer()
-    : mcp(CAN_CS_PIN),
-      seenIds{0},
+    : seenIds{0},
       seenCounts{0},
       seenCount(0),
       lastSummary(0),
@@ -21,25 +14,18 @@ void CanSniffer::begin() {
     Serial.println("  Lithium Balance — LiBat CANbus v1.0");
     Serial.println("========================================");
 
-    setupInterface();
-
-    if (!initMCP()) {
-        Serial.println("\n[HATA] MCP2515 ile SPI iletisimi kurulamadi!");
+    if (!initTWAI()) {
+        Serial.println("\n[HATA] Dahili CAN (TWAI) baslatilamadi!");
         Serial.println("Kontrol listesi:");
-        Serial.println("  1. VCC -> 5V (3.3V yetmeyebilir)");
-        Serial.println("  2. GND -> GND (ortak)");
-        Serial.println("  3. CS  -> GPIO5");
-        Serial.println("  4. SO  -> GPIO19 (MISO)");
-        Serial.println("  5. SI  -> GPIO23 (MOSI)");
-        Serial.println("  6. SCK -> GPIO18");
-        Serial.println("  7. INT -> GPIO4");
+        Serial.println("  1. CAN transceiver besleme (VCC/GND)");
+        Serial.println("  2. CAN_TX -> GPIO4 (TJA1050 TXD)");
+        Serial.println("  3. CAN_RX -> GPIO5 (TJA1050 RXD)");
+        Serial.println("  4. CANH / CANL hattinin BMS'e baglantisi");
+        Serial.println("  5. 120 ohm sonlandirma direnci");
         while (1) {
             delay(1000);
         }
     }
-
-    mcp.setMode(MCP_NORMAL);
-    pinMode(CAN_INT_PIN, INPUT);
 
     Serial.println("\n--- Dinleniyor ---");
     Serial.println(
@@ -53,18 +39,20 @@ void CanSniffer::begin() {
 void CanSniffer::handle() {
     printSummary();
 
-    if (digitalRead(CAN_INT_PIN) != LOW) {
+    twai_message_t message;
+    // Donanim belleginden veriyi cek; frame yoksa ciktan don.
+    if (twai_receive(&message, 0) != ESP_OK) {
         return;
     }
 
-    unsigned long rxId = 0;
-    unsigned char dlc = 0;
+    unsigned long rxId = message.identifier;
+    unsigned char dlc = message.data_length_code;
     unsigned char buf[8] = {0};
+    for (uint8_t i = 0; i < dlc && i < 8; i++) {
+        buf[i] = message.data[i];
+    }
 
-    mcp.readMsgBuf(&rxId, &dlc, buf);
-
-    bool isExtended = (rxId & 0x80000000) != 0;
-    rxId &= 0x1FFFFFFF;
+    bool isExtended = message.extd != 0;
 
     recordId(rxId);
 
@@ -107,21 +95,24 @@ void CanSniffer::printRawFrame(uint32_t id, bool isExtended, uint8_t dlc,
     Serial.println();
 }
 
-void CanSniffer::setupInterface() {
-    SPI.begin(18, 19, 23, CAN_CS_PIN);
-}
+bool CanSniffer::initTWAI() {
+    // Baud rate dogrudan 500 kbps olarak sabitlendi (dongusel tarama yok).
+    twai_general_config_t g_config =
+        TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, TWAI_MODE_NORMAL);
+    twai_timing_config_t t_config = TWAI_TIMING_CONFIG_500KBITS();
+    twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
 
-bool CanSniffer::initMCP() {
-    for (const auto& cfg : BAUD_LIST) {
-        Serial.printf("Deneniyor: %s @ 8MHz ... ", cfg.label);
-        if (mcp.begin(MCP_ANY, cfg.baud, MCP_8MHZ) == CAN_OK) {
-            Serial.printf("BASARILI!\n");
-            return true;
-        }
-        Serial.println("basarisiz.");
-        delay(100);
+    Serial.print("TWAI @ 500 kbps baslatiliyor ... ");
+    if (twai_driver_install(&g_config, &t_config, &f_config) != ESP_OK) {
+        Serial.println("driver kurulamadi.");
+        return false;
     }
-    return false;
+    if (twai_start() != ESP_OK) {
+        Serial.println("baslatilamadi.");
+        return false;
+    }
+    Serial.println("BASARILI!");
+    return true;
 }
 
 void CanSniffer::recordId(uint32_t id) {
